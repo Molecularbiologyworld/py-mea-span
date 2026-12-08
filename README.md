@@ -34,7 +34,7 @@ To install the latest commit on `master` directly from GitHub:
 pip install git+https://github.com/Molecularbiologyworld/py-mea-span.git
 ```
 
-**Requirements:** Python ≥ 3.10, numpy, scipy, pandas, matplotlib, pingouin, statsmodels.
+**Requirements:** Python ≥ 3.10, numpy, scipy, pandas, matplotlib, seaborn, pingouin, statsmodels.
 
 ---
 
@@ -227,6 +227,76 @@ mea-span stats master.csv   --metric network_burst_freq   --test mixed --longitu
 
 ---
 
+## Reproducing the figures in the manuscript
+
+These steps reproduce the analysis of the LGI2 knockdown dataset from a fresh installation: 54 recordings from two 24-well plates, DIV 12 to 44. Every command is a single line, so it can be pasted into Anaconda Prompt, PowerShell or a Unix shell as it is. The whole procedure takes about five minutes on a laptop.
+
+**1. Create an environment and install the package.**
+
+```bash
+conda create -y -n mea-span python=3.12
+conda activate mea-span
+pip install py-mea-span==0.7.0
+mea-span --version
+```
+
+**2. Get the recordings.** Download the 54 `.spk` files (Zenodo; the link will be added here when the dataset is released) into a folder named `data`, and run the following commands from the folder that contains `data`.
+
+**3. Build the master table.** The `--well` flags give the condition, biological replicate, technical replicate and batch of each well. This step reads all 54 recordings and takes about four minutes.
+
+```bash
+mea-span build data --active-threshold 0.0833333 --well 1_A1=SCRM,B1,T1,Batch1 --well 1_A2=LGI2_KD4,B1,T1,Batch1 --well 1_A3=LGI2_KD5,B1,T1,Batch1 --well 1_A4=SCRM,B2,T1,Batch2 --well 1_A5=LGI2_KD4,B2,T1,Batch2 --well 1_A6=LGI2_KD5,B2,T1,Batch2 --well 1_B1=SCRM,B1,T2,Batch1 --well 1_B2=LGI2_KD4,B1,T2,Batch1 --well 1_B3=LGI2_KD5,B1,T2,Batch1 --well 1_B4=SCRM,B2,T2,Batch2 --well 1_B5=LGI2_KD4,B2,T2,Batch2 --well 1_B6=LGI2_KD5,B2,T2,Batch2 --well 1_C1=SCRM,B1,T3,Batch1 --well 1_C2=LGI2_KD4,B1,T3,Batch1 --well 1_C3=LGI2_KD5,B1,T3,Batch1 --well 1_C4=SCRM,B2,T3,Batch2 --well 1_C5=LGI2_KD4,B2,T3,Batch2 --well 1_C6=LGI2_KD5,B2,T3,Batch2 --well 1_D1=SCRM,B1,T4,Batch1 --well 1_D2=LGI2_KD4,B1,T4,Batch1 --well 1_D3=LGI2_KD5,B1,T4,Batch1 --well 1_D4=SCRM,B2,T4,Batch2 --well 1_D5=LGI2_KD4,B2,T4,Batch2 --well 1_D6=LGI2_KD5,B2,T4,Batch2 --well 2_A1=SCRM,B3,T1,Batch3 --well 2_A2=LGI2_KD4,B3,T1,Batch3 --well 2_A3=LGI2_KD5,B3,T1,Batch3 --well 2_B1=SCRM,B3,T2,Batch3 --well 2_B2=LGI2_KD4,B3,T2,Batch3 --well 2_B3=LGI2_KD5,B3,T2,Batch3 --well 2_C1=SCRM,B3,T3,Batch3 --well 2_C2=LGI2_KD4,B3,T3,Batch3 --well 2_C3=LGI2_KD5,B3,T3,Batch3 --well 2_D1=SCRM,B3,T4,Batch3 --well 2_D2=LGI2_KD4,B3,T4,Batch3 --well 2_D3=LGI2_KD5,B3,T4,Batch3 --out results/master.csv
+```
+
+**4. Raster plots (Figure 3).**
+
+```bash
+mea-span plot raster data/Plate1_DIV28.spk --wells A1 A3 --active-threshold 0.0833333 --time-start 100 --time-end 400 --figsize 8 5 --font-scale 1.3 --out results/figure3
+```
+
+**5. Plate heatmaps at DIV 28 (Figure 4).**
+
+```bash
+mea-span plot heatmap results/master.csv --metric mean_mfr_hz burst_freq_avg network_burst_freq --div 28 --figsize 11 3.6 --font-scale 1.3 --out results/figure4
+```
+
+**6. Time courses (Figure 5A-D).**
+
+```bash
+mea-span plot trajectory results/master.csv --metric mean_mfr_hz burst_freq_avg network_burst_freq mean_sttc --pool --xtick-step 5 --group-order SCRM LGI2_KD4 LGI2_KD5 --color SCRM=#2CA02C --color LGI2_KD4=#F4A6A6 --color LGI2_KD5=#FF4040 --figsize 5 5 --font-scale 1.3 --out results/figure5
+```
+
+**7. Violin plots at DIV 28 (Figure 5E-G).**
+
+```bash
+mea-span plot timepoint results/master.csv --metric mean_mfr_hz burst_freq_avg network_burst_freq --div 28 --test mixed --compare SCRM LGI2_KD4 --compare SCRM LGI2_KD5 --point-shape batch --group-order SCRM LGI2_KD4 LGI2_KD5 --color SCRM=#2CA02C --color LGI2_KD4=#F4A6A6 --color LGI2_KD5=#FF4040 --figsize 5 5 --font-scale 1.3 --out results/figure5
+```
+
+**8. Statistics at DIV 28.**
+
+```bash
+mea-span stats results/master.csv --metric mean_mfr_hz burst_freq_avg network_burst_freq mean_sttc --div 28 --test mixed --compare SCRM LGI2_KD4 --compare SCRM LGI2_KD5 --out results/stats_DIV28.csv
+```
+
+**9. Longitudinal model, before and after DIV 24.**
+
+```bash
+mea-span stats results/master.csv --metric mean_mfr_hz burst_freq_avg network_burst_freq mean_sttc --test mixed --longitudinal --split-at 24 --compare SCRM LGI2_KD4 --compare SCRM LGI2_KD5 --out results/stats_longitudinal.csv
+```
+
+**Output.** Each plot command writes one PNG per panel:
+
+| Manuscript | File in `results/` |
+|---|---|
+| Figure 3 | `figure3/A1_raster.png`, `figure3/A3_raster.png` |
+| Figure 4 | `figure4/<metric>/DIV_28.png` (both plates in one image, shared colour scale) |
+| Figure 5A-D | `figure5/trajectory_<metric>.png` |
+| Figure 5E-G | `figure5/<metric>/DIV_28.png` |
+| Statistics at DIV 28 | `stats_DIV28.csv` |
+| Longitudinal model | `stats_longitudinal.csv` |
+
+---
+
 ## Single-recording commands
 
 For ad-hoc inspection of one `.spk` file without going through `build`:
@@ -303,7 +373,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-649 tests covering every module: binary parser, burst detection, network-burst detection, synchrony, statistical tests, every viz function, and every CLI subcommand.
+751 tests covering every module: binary parser, burst detection, network-burst detection, synchrony, statistical tests, every viz function, and every CLI subcommand.
 
 ---
 
