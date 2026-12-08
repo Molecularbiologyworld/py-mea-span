@@ -5,6 +5,8 @@ from py_mea_span.stats.compare import (
     compare_conditions,
     compute_icc,
     longitudinal_model,
+    mixed_model_longitudinal,
+    mixed_model_pairwise,
     pairwise_test,
     tukey_hsd_pairwise,
 )
@@ -14,6 +16,8 @@ __all__ = [
     "compare_conditions",
     "compute_icc",
     "longitudinal_model",
+    "mixed_model_longitudinal",
+    "mixed_model_pairwise",
     "pairwise_test",
     "tukey_hsd_pairwise",
 ]

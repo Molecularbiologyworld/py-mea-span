@@ -137,6 +137,16 @@ def well_channels_1based(well: str) -> List[int]:
 # Entry type IDs (EntryRecordID.m):
 #   0x00 Terminate  0x01 NotesArray  0x02 ChannelArray  0x03 BlockVectorHeader
 #   0x04 BlockVectorData  0x05 BlockVectorHeaderExtension  0x06 Tag  0xFF Skip
+#   0x07 combined BlockVectorHeader (header version 1.3 files)
+#
+# Combined BlockVectorHeader (0x07), as written by AxIS Navigator 3.x.
+# Only the leading fields are used:
+#   uint16×4 version fields                  (bytes  0–7)
+#   double  SamplingFrequency                (bytes  8–15)
+#   double  VoltageScale                     (bytes 16–23)
+#   uint32  NumChannelsPerBlock              (bytes 24–27)
+#   uint32  NumSamplesPerBlock               (bytes 32–35)
+#   uint32  BlockHeaderSize                  (bytes 40–43)
 #
 # BlockVectorHeader (0x03) — 64 bytes:
 #   double SamplingFrequency (8)
@@ -170,6 +180,7 @@ _ID_BVHEADER: int = 0x03
 _ID_BVDATA: int = 0x04
 _ID_BVHDREXT: int = 0x05
 _ID_TAG: int = 0x06
+_ID_COMBINED_BVHEADER: int = 0x07
 _ID_SKIP: int = 0xFF
 
 
@@ -273,6 +284,49 @@ def _read_bv_header(data: bytes, offset: int) -> Optional[Dict]:
     }
 
 
+def _read_combined_bv_header(
+    data: bytes, offset: int, length: Optional[int],
+) -> Optional[Dict]:
+    """Parse the leading fields of a combined BlockVectorHeader entry.
+
+    Files with header version 1.3 store the acquisition settings in one
+    combined entry (type 0x07) instead of a BlockVectorHeader (0x03).
+
+    Parameters
+    ----------
+    data : bytes
+        Full file contents.
+    offset : int
+        Byte offset of the entry content within *data*.
+    length : int or None
+        Byte length of the entry content.
+
+    Returns
+    -------
+    dict or None
+        Same keys as :func:`_read_bv_header`, or ``None`` if the content
+        is too short or its values are implausible.
+    """
+    if (length is not None and length < 44) or offset + 44 > len(data):
+        return None
+    fs, vs = struct.unpack_from("<dd", data, offset + 8)
+    n_ch, = struct.unpack_from("<I", data, offset + 24)
+    n_samp, = struct.unpack_from("<I", data, offset + 32)
+    hdr_sz, = struct.unpack_from("<I", data, offset + 40)
+    if not (1000.0 < fs < 200_000.0):
+        return None
+    if not (1 <= n_ch <= 16 and 1 <= n_samp <= 10_000 and 30 <= hdr_sz <= 1024):
+        return None
+    return {
+        "fs": fs,
+        "voltage_scale": vs,
+        "first_block": 0,
+        "n_ch": n_ch,
+        "n_samp": n_samp,
+        "hdr_sz": hdr_sz,
+    }
+
+
 # ── Public loader ─────────────────────────────────────────────────────────────
 
 def load_spikes_from_spk(
@@ -307,7 +361,8 @@ def load_spikes_from_spk(
         Mapping from electrode ID (e.g. ``'A1_11'``) to a sorted
         1-D array of spike timestamps in **seconds**.
     total_time_s : float
-        Recording duration inferred from the last spike timestamp.
+        Recording duration in seconds, taken as the last spike timestamp
+        rounded up to a whole second.
 
     Raises
     ------
@@ -404,6 +459,14 @@ def load_spikes_from_spk(
                     pos += 64
                 continue
 
+            if type_id == _ID_COMBINED_BVHEADER:
+                hdr = _read_combined_bv_header(raw, pos, length)
+                if hdr is not None:
+                    bv_header = hdr
+                if length is not None:
+                    pos += length
+                continue
+
             if type_id == _ID_BVHDREXT:
                 if length is not None:
                     pos += length
@@ -429,6 +492,21 @@ def load_spikes_from_spk(
         raise ValueError("Could not find BlockVectorData in .spk file.")
 
     # ── 4. Determine spike record size ────────────────────────────────────────
+    # A header whose record size does not divide the spike data evenly
+    # cannot be right; ignore it and use the fallback below.
+    if bv_header is not None:
+        _rec = (int(bv_header["hdr_sz"])
+                + int(bv_header["n_ch"]) * int(bv_header["n_samp"]) * 2)
+        _avail = (bv_data_length if bv_data_length is not None
+                  else size - bv_data_start)
+        if _rec <= 0 or _avail % _rec != 0:
+            log.warning(
+                "[spk] Header of '%s' gives a spike record size (%d bytes) "
+                "that does not fit the spike data; ignoring the header.",
+                spk_path.name, _rec,
+            )
+            bv_header = None
+
     if bv_header is not None:
         fs: float = bv_header["fs"]
         hdr_sz: int = int(bv_header["hdr_sz"])
@@ -517,7 +595,14 @@ def load_spikes_from_spk(
         spike_chi[i] = chi_val
         spike_ach[i] = ach_val
 
-    total_time_s: float = float(spike_ts.max()) if n_spikes > 0 else 0.0
+    # Recording duration: the last spike time rounded up to a whole second.
+    # The file read here does not expose the recording length directly, and
+    # the last spike falls slightly before the end of the recording.
+    # NeuralMetric Tools analyses a window ending on a whole second; rounding
+    # up reproduces that window.
+    total_time_s: float = (
+        float(np.ceil(spike_ts.max())) if n_spikes > 0 else 0.0
+    )
 
     # ── 6. Map channels → electrode IDs ──────────────────────────────────────
     if wells is not None:

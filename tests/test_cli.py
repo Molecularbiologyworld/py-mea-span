@@ -191,7 +191,7 @@ class TestSaveCsvs:
     def test_well_summary_content(self, ran_exp, tmp_path):
         _save_csvs(ran_exp, tmp_path)
         df = pd.read_csv(tmp_path / "well_summary.csv")
-        assert "mean_mfr_active_hz" in df.columns
+        assert "mean_mfr_hz" in df.columns
         assert len(df) == 2   # A1, B1
 
 
@@ -212,7 +212,7 @@ class TestPrintSummary:
     def test_contains_metric_name(self, ran_exp, capsys):
         _print_summary(ran_exp)
         out = capsys.readouterr().out
-        assert "mean_mfr_active_hz" in out
+        assert "mean_mfr_hz" in out
 
 
 # ── _cmd_run ──────────────────────────────────────────────────────────────────
@@ -333,7 +333,7 @@ class TestCmdSummary:
         mock_exp.well_summary = pd.DataFrame({
             "well_id": ["A1"],
             "n_active": [4],
-            "mean_mfr_active_hz": [1.5],
+            "mean_mfr_hz": [1.5],
             "mean_sttc": [0.3],
             "burst_freq_avg": [0.1],
             "burst_duration_avg": [0.5],
@@ -397,7 +397,7 @@ class TestMain:
         mock_exp.well_summary = pd.DataFrame({
             "well_id": ["A1"],
             "n_active": [4],
-            "mean_mfr_active_hz": [1.5],
+            "mean_mfr_hz": [1.5],
             "mean_sttc": [0.3],
             "burst_freq_avg": [0.1],
             "burst_duration_avg": [0.5],
@@ -1193,7 +1193,7 @@ class TestLoadLayoutFromCsv:
 # ── --pool aggregation ────────────────────────────────────────────────────────
 
 class TestFillMetricNans:
-    def test_nan_in_metric_column_filled_with_zero(self):
+    def test_frequency_filled_with_zero(self):
         df = pd.DataFrame({
             "condition": ["A", "A", "B"],
             "DIV":       [14, 21, 14],
@@ -1202,46 +1202,66 @@ class TestFillMetricNans:
         out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
         assert out["burst_freq_avg"].tolist() == [0.0, 1.0, 2.0]
 
+    @pytest.mark.parametrize("col", [
+        "n_bursts", "n_bursting_electrodes", "burst_freq_avg", "burst_pct_avg",
+        "n_network_bursts", "network_burst_freq", "network_burst_pct",
+    ])
+    def test_counts_frequencies_percentages_filled(self, col):
+        df = pd.DataFrame({"condition": ["A", "A"], "DIV": [14, 21],
+                           col: [np.nan, 3.0]})
+        out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
+        assert out[col].tolist() == [0.0, 3.0]
+
+    @pytest.mark.parametrize("col", [
+        "burst_duration_avg", "n_spikes_per_burst_avg",
+        "mean_isi_within_burst_avg", "ibi_avg", "ibi_cv_avg",
+        "network_burst_duration_avg", "n_elecs_per_nb_avg",
+        "network_ibi_cv", "isi_cv_avg", "mean_sttc",
+    ])
+    def test_undefined_metrics_stay_nan(self, col):
+        # No bursts -> a duration / interval / ratio / CV is undefined,
+        # not zero, so it must not be filled.
+        df = pd.DataFrame({"condition": ["A", "A"], "DIV": [14, 21],
+                           col: [np.nan, 3.0]})
+        out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
+        assert pd.isna(out[col].iloc[0])
+        assert out[col].iloc[1] == 3.0
+
     def test_identifier_columns_untouched(self):
-        # well_id is in the denylist; NaN there should NOT be filled.
         df = pd.DataFrame({
             "well_id":   ["A1", None, "B1"],
             "condition": ["A", "A", "B"],
             "DIV":       [14, 14, 14],
-            "metric":    [np.nan, 1.0, 2.0],
+            "n_bursts":  [np.nan, 1.0, 2.0],
         })
         out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
         assert out["well_id"].tolist()[0] == "A1"
-        # NaN in well_id stays NaN.
         assert pd.isna(out["well_id"].tolist()[1])
-        # NaN in metric becomes 0.
-        assert out["metric"].tolist() == [0.0, 1.0, 2.0]
+        assert out["n_bursts"].tolist() == [0.0, 1.0, 2.0]
 
     def test_time_and_group_columns_untouched(self):
         df = pd.DataFrame({
             "condition": ["A", None, "B"],
             "DIV":       [14, 21, np.nan],
-            "metric":    [np.nan, 1.0, 2.0],
+            "n_bursts":  [np.nan, 1.0, 2.0],
         })
         out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
-        # group_col / time_col NaNs stay NaN.
         assert pd.isna(out["condition"].tolist()[1])
         assert pd.isna(out["DIV"].tolist()[2])
-        # metric NaN becomes 0.
-        assert out["metric"].tolist() == [0.0, 1.0, 2.0]
+        assert out["n_bursts"].tolist() == [0.0, 1.0, 2.0]
 
-    def test_nonnumeric_metric_columns_skipped(self):
+    def test_unknown_columns_untouched(self):
+        # Columns that are not known count / frequency / percentage
+        # metrics are never filled.
         df = pd.DataFrame({
             "condition": ["A", "A"],
             "DIV":       [14, 21],
-            "label":     ["x", None],   # string column, not a metric
-            "metric":    [np.nan, 1.0],
+            "label":     ["x", None],
+            "custom":    [np.nan, 1.0],
         })
         out = _fill_metric_nans(df, group_col="condition", time_col="DIV")
-        # String column with None unchanged.
         assert pd.isna(out["label"].tolist()[1])
-        # Numeric metric filled.
-        assert out["metric"].tolist() == [0.0, 1.0]
+        assert pd.isna(out["custom"].tolist()[0])
 
 
 class TestMaybeAggregateReplicates:
@@ -1314,7 +1334,7 @@ class TestBuildAndShowLayoutEnd2End:
             "bio_rep":   ["B1", "B1", "B2"],
             "tech_rep":  ["T1", "T1", "T1"],
             "batch":     ["Batch1", "Batch1", "Plate2"],
-            "mean_mfr_active_hz": [0.1, 0.2, 0.15],
+            "mean_mfr_hz": [0.1, 0.2, 0.15],
         })
         p = tmp_path / "master.csv"
         df.to_csv(p, index=False)
@@ -1414,6 +1434,85 @@ class TestStatsParser:
         p = build_parser()
         with pytest.raises(SystemExit):
             p.parse_args(["stats", "x.csv"])  # no --out
+
+    def test_mixed_is_a_test_choice(self):
+        p = build_parser()
+        args = p.parse_args([
+            "stats", "x.csv", "--test", "mixed", "--out", "out.csv",
+        ])
+        assert args.test == "mixed"
+        args = p.parse_args([
+            "plot", "timepoint", "x.csv", "--test", "mixed",
+        ])
+        assert args.test == "mixed"
+
+
+class TestMixedModelEnd2End:
+    def _csv(self, tmp_path: Path, with_bio_rep: bool = True) -> Path:
+        rng = np.random.default_rng(1)
+        rows = []
+        for cond, mu in (("SCRM", 2.0), ("LGI2_KD4", 4.0), ("LGI2_KD5", 4.5)):
+            for rep in ("B1", "B2", "B3"):
+                shift = rng.normal(0, 0.3)
+                for w in range(4):
+                    row = {
+                        "well_id":   f"{cond}_{rep}_{w}",
+                        "plate":     1,
+                        "DIV":       28,
+                        "condition": cond,
+                        "mfr":       float(mu + shift + rng.normal(0, 0.2)),
+                    }
+                    if with_bio_rep:
+                        row["bio_rep"] = rep
+                    rows.append(row)
+        p = tmp_path / "master.csv"
+        pd.DataFrame(rows).to_csv(p, index=False)
+        return p
+
+    def test_stats_writes_confidence_intervals(self, tmp_path):
+        out = tmp_path / "stats.csv"
+        rc = main([
+            "stats", str(self._csv(tmp_path)),
+            "--metric", "mfr", "--div", "28", "--test", "mixed",
+            "--compare", "SCRM", "LGI2_KD4",
+            "--compare", "SCRM", "LGI2_KD5",
+            "--out", str(out),
+        ])
+        assert rc == 0
+        df = pd.read_csv(out)
+        assert len(df) == 2
+        assert (df["test"] == "mixed_model_holm").all()
+        assert {"ci_low", "ci_high", "df", "p_unadjusted"} <= set(df.columns)
+        # Every well is used, and replicates set the degrees of freedom.
+        assert (df["n_a"] == 12).all() and (df["n_b"] == 12).all()
+        assert (df["df"] == 6).all()
+
+    def test_stats_without_bio_rep_column_fails(self, tmp_path):
+        out = tmp_path / "stats.csv"
+        rc = main([
+            "stats", str(self._csv(tmp_path, with_bio_rep=False)),
+            "--metric", "mfr", "--test", "mixed", "--out", str(out),
+        ])
+        assert rc == 1
+        assert not out.exists()
+
+    def test_timepoint_plot_shows_every_well(self, tmp_path):
+        out_dir = tmp_path / "violin"
+        rc = main([
+            "plot", "timepoint", str(self._csv(tmp_path)),
+            "--metric", "mfr", "--div", "28", "--test", "mixed",
+            "--out", str(out_dir),
+        ])
+        assert rc == 0
+        assert (out_dir / "mfr" / "DIV_28.png").exists()
+
+    def test_timepoint_without_bio_rep_column_fails(self, tmp_path):
+        rc = main([
+            "plot", "timepoint", str(self._csv(tmp_path, with_bio_rep=False)),
+            "--metric", "mfr", "--div", "28", "--test", "mixed",
+            "--out", str(tmp_path / "violin"),
+        ])
+        assert rc == 1
 
 
 class TestStatsEnd2End:
@@ -1546,3 +1645,133 @@ class TestRealSpkSmoke:
         ])
         assert rc == 0
         assert (tmp_path / "out" / "well_summary.csv").exists()
+
+
+class TestLongitudinalEnd2End:
+    def _csv(self, tmp_path: Path) -> Path:
+        rng = np.random.default_rng(3)
+        rows = []
+        for cond, bump in (("SCRM", 0.0), ("LGI2_KD4", 2.0), ("LGI2_KD5", 2.5)):
+            for rep in ("B1", "B2", "B3"):
+                shift = rng.normal(0, 0.3)
+                change = rng.normal(0, 0.2)
+                for w in range(4):
+                    wshift = rng.normal(0, 0.2)
+                    for div in (20, 22, 24, 26, 28):
+                        mu = 2.0 + shift + wshift
+                        if div >= 24:
+                            mu += bump + change
+                        rows.append({
+                            "well_id": f"{cond}_{rep}_{w}", "plate": 1,
+                            "DIV": div, "condition": cond, "bio_rep": rep,
+                            "mfr": float(mu + rng.normal(0, 0.2)),
+                        })
+        p = tmp_path / "master.csv"
+        pd.DataFrame(rows).to_csv(p, index=False)
+        return p
+
+    def _run(self, tmp_path, *extra):
+        out = tmp_path / "stats.csv"
+        rc = main([
+            "stats", str(self._csv(tmp_path)), "--metric", "mfr",
+            "--compare", "SCRM", "LGI2_KD4", "--compare", "SCRM", "LGI2_KD5",
+            "--out", str(out), *extra,
+        ])
+        return rc, out
+
+    def test_split_writes_three_terms_per_pair(self, tmp_path):
+        rc, out = self._run(tmp_path, "--test", "mixed", "--longitudinal",
+                            "--split-at", "24")
+        assert rc == 0
+        df = pd.read_csv(out)
+        assert len(df) == 6
+        assert set(df["term"]) == {"before", "after", "change"}
+        assert (df["test"] == "mixed_model_longitudinal_holm").all()
+        assert (df["df"] == 6).all()
+        assert (df["DIV_min"] == 20).all() and (df["DIV_max"] == 28).all()
+        assert (df.loc[df["term"] == "before", "significance"] == "ns").all()
+        assert (df.loc[df["term"] == "change", "p_adj"] < 0.05).all()
+
+    def test_without_split_writes_overall(self, tmp_path):
+        rc, out = self._run(tmp_path, "--test", "mixed", "--longitudinal",
+                            "--div-min", "24")
+        assert rc == 0
+        df = pd.read_csv(out)
+        assert list(df["term"]) == ["overall", "overall"]
+        assert (df["DIV_min"] == 24).all()
+
+    def test_longitudinal_needs_mixed(self, tmp_path):
+        rc, out = self._run(tmp_path, "--longitudinal")
+        assert rc == 1 and not out.exists()
+
+    def test_split_needs_longitudinal(self, tmp_path):
+        rc, out = self._run(tmp_path, "--test", "mixed", "--split-at", "24")
+        assert rc == 1 and not out.exists()
+
+    def test_split_outside_range_fails(self, tmp_path):
+        rc, out = self._run(tmp_path, "--test", "mixed", "--longitudinal",
+                            "--split-at", "99")
+        assert rc == 1 and not out.exists()
+
+
+class TestFontScale:
+    def _csv(self, tmp_path: Path) -> Path:
+        rng = np.random.default_rng(5)
+        rows = []
+        for cond, mu in (("SCRM", 2.0), ("KD", 4.0)):
+            for rep in ("B1", "B2", "B3"):
+                for w in range(3):
+                    for div in (14, 21, 28):
+                        rows.append({
+                            "well_id": f"{cond}_{rep}_{w}", "plate": 1,
+                            "DIV": div, "condition": cond, "bio_rep": rep,
+                            "mfr": float(mu + rng.normal(0, 0.3)),
+                        })
+        p = tmp_path / "master.csv"
+        pd.DataFrame(rows).to_csv(p, index=False)
+        return p
+
+    def _label_sizes(self, tmp_path, monkeypatch, *extra):
+        """Run a trajectory plot and return the x-label size at save time."""
+        from matplotlib.figure import Figure
+        sizes = []
+        original = Figure.savefig
+
+        def spy(self, *a, **kw):
+            sizes.append(self.axes[0].xaxis.label.get_fontsize())
+            return original(self, *a, **kw)
+
+        monkeypatch.setattr(Figure, "savefig", spy)
+        rc = main(["plot", "trajectory", str(self._csv(tmp_path)),
+                   "--metric", "mfr", "--out", str(tmp_path / "fig"), *extra])
+        assert rc == 0
+        return sizes
+
+    def test_default_leaves_text_unchanged(self, tmp_path, monkeypatch):
+        base = self._label_sizes(tmp_path, monkeypatch)
+        again = self._label_sizes(tmp_path, monkeypatch, "--font-scale", "1")
+        assert base[0] == again[0]
+
+    def test_scale_multiplies_text_size(self, tmp_path, monkeypatch):
+        base = self._label_sizes(tmp_path, monkeypatch)
+        big = self._label_sizes(tmp_path, monkeypatch, "--font-scale", "1.5")
+        assert big[0] == pytest.approx(base[0] * 1.5)
+
+    def test_savefig_is_restored_afterwards(self, tmp_path):
+        from matplotlib.figure import Figure
+        before = Figure.savefig
+        main(["plot", "trajectory", str(self._csv(tmp_path)), "--metric", "mfr",
+              "--font-scale", "1.3", "--out", str(tmp_path / "fig")])
+        assert Figure.savefig is before
+
+    def test_figure_is_written(self, tmp_path):
+        out = tmp_path / "fig"
+        rc = main(["plot", "timepoint", str(self._csv(tmp_path)), "--metric", "mfr",
+                   "--div", "28", "--font-scale", "1.3", "--out", str(out)])
+        assert rc == 0
+        assert list(out.rglob("*.png"))
+
+    def test_non_positive_scale_fails(self, tmp_path):
+        rc = main(["plot", "trajectory", str(self._csv(tmp_path)), "--metric", "mfr",
+                   "--font-scale", "0", "--out", str(tmp_path / "fig")])
+        assert rc == 1

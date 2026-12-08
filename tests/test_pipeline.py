@@ -227,7 +227,7 @@ class TestWellSummary:
 
     def test_columns_present(self, single_exp):
         for col in ("well_id", "n_electrodes", "n_active",
-                    "mean_mfr_active_hz", "isi_cv_avg",
+                    "mean_mfr_hz", "isi_cv_avg",
                     "n_network_bursts", "network_burst_freq",
                     "network_burst_pct", "network_ibi_cv", "mean_sttc"):
             assert col in single_exp.well_summary.columns
@@ -239,7 +239,7 @@ class TestWellSummary:
         assert single_exp.well_summary["n_active"].iloc[0] == 4
 
     def test_mean_mfr_positive(self, single_exp):
-        assert single_exp.well_summary["mean_mfr_active_hz"].iloc[0] > 0
+        assert single_exp.well_summary["mean_mfr_hz"].iloc[0] > 0
 
     def test_multi_well_row_count(self, multi_exp):
         assert len(multi_exp.well_summary) == 4
@@ -315,16 +315,16 @@ class TestJoinedSummary:
 class TestCompare:
     def test_returns_compare_result(self, multi_exp):
         from py_mea_span.stats.compare import CompareResult
-        res = multi_exp.compare("mean_mfr_active_hz")
+        res = multi_exp.compare("mean_mfr_hz")
         assert isinstance(res, CompareResult)
 
     def test_p_value_in_range(self, multi_exp):
-        res = multi_exp.compare("mean_mfr_active_hz")
+        res = multi_exp.compare("mean_mfr_hz")
         assert 0.0 <= res.p_value <= 1.0
 
     def test_no_group_col_raises(self, single_exp):
         with pytest.raises(ValueError, match="condition"):
-            single_exp.compare("mean_mfr_active_hz")
+            single_exp.compare("mean_mfr_hz")
 
 
 # ── Visualisation methods ─────────────────────────────────────────────────────
@@ -351,13 +351,13 @@ class TestVizMethods:
             single_exp.plot_isi("A1_99")
 
     def test_plot_trajectory_returns_figure(self, multi_exp):
-        fig = multi_exp.plot_trajectory("mean_mfr_active_hz")
+        fig = multi_exp.plot_trajectory("mean_mfr_hz")
         assert isinstance(fig, Figure)
 
     def test_plot_trajectory_no_metadata_raises(self, single_exp):
         # No metadata loaded → missing condition/DIV columns.
         with pytest.raises(ValueError):
-            single_exp.plot_trajectory("mean_mfr_active_hz")
+            single_exp.plot_trajectory("mean_mfr_hz")
 
     def test_plot_sttc_returns_figure(self, single_exp):
         fig = single_exp.plot_sttc("A1")

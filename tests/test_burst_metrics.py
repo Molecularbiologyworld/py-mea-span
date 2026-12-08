@@ -180,6 +180,52 @@ class TestAggregateWellBursts:
 
 # ── Integration with detect_bursts ────────────────────────────────────────────
 
+class TestWellWithoutBursts:
+    """A well with no bursts: zero for counts, frequency and percentage;
+    undefined (NaN) for everything else."""
+
+    def _metrics(self):
+        from py_mea_span.burst.metrics import well_burst_metrics
+        spikes = {"A1_11": np.array([1.0, 5.0, 9.0]), "A1_12": np.array([])}
+        return well_burst_metrics({"A1_11": [], "A1_12": []}, 10.0, spikes)
+
+    @pytest.mark.parametrize("key", [
+        "n_bursts", "n_bursting_electrodes", "burst_freq_avg", "burst_pct_avg",
+    ])
+    def test_zero_metrics(self, key):
+        assert self._metrics()[key] == 0
+
+    @pytest.mark.parametrize("key", [
+        "burst_duration_avg", "n_spikes_per_burst_avg",
+        "mean_isi_within_burst_avg", "median_isi_within_burst_avg",
+        "median_mean_isi_ratio_burst_avg", "ibi_avg", "ibi_cv_avg",
+    ])
+    def test_undefined_metrics(self, key):
+        assert math.isnan(self._metrics()[key])
+
+
+class TestBurstPercentageAverage:
+    """Burst % avg is the mean over electrodes with at least one spike."""
+
+    def test_silent_electrodes_excluded_nonbursting_count_as_zero(self):
+        from py_mea_span.burst.metrics import well_burst_metrics
+        spikes = {
+            # 10 spikes, 5 of them in one burst -> 50 %
+            "A1_11": np.concatenate([np.arange(1.0, 1.05, 0.01)[:5],
+                                     np.array([10.0, 20.0, 30.0, 40.0, 50.0])]),
+            "A1_12": np.array([5.0, 25.0]),   # spikes but no burst -> 0 %
+            "A1_13": np.array([]),            # silent -> not counted
+        }
+        bursts = {
+            "A1_11": [_make_burst(1.0, 1.04, n=5)],
+            "A1_12": [],
+            "A1_13": [],
+        }
+        m = well_burst_metrics(bursts, 60.0, spikes)
+        # (50 + 0) / 2 spiking electrodes = 25, not (50 + 0 + 0) / 3.
+        assert m["burst_pct_avg"] == pytest.approx(25.0)
+
+
 class TestIntegrationWithDetection:
     """Round-trip: detect bursts → convert to DataFrame → check values."""
 

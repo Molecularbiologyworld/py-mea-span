@@ -45,6 +45,7 @@ def plot_condition_violin(
     point_size: float = 40.0,
     show_stats: bool = True,
     stat_test: str = "tukey",
+    replicate_col: str = "bio_rep",
     compare_pairs: Optional[Sequence[Tuple[str, str]]] = None,
     point_hue_col: Optional[str] = None,
     point_palette: Optional[dict] = None,
@@ -129,6 +130,15 @@ def plot_condition_violin(
         keep_cols.append(point_hue_col)
     if point_shape_col and point_shape_col in data.columns and point_shape_col not in keep_cols:
         keep_cols.append(point_shape_col)
+    use_replicates = stat_test == "mixed"
+    if use_replicates:
+        if replicate_col not in data.columns:
+            raise ValueError(
+                f"stat_test='mixed' needs the biological-replicate column "
+                f"'{replicate_col}', which is missing from DataFrame."
+            )
+        if replicate_col not in keep_cols:
+            keep_cols.append(replicate_col)
     data = data[keep_cols].dropna(subset=[metric])
 
     all_groups = sorted(data[group_col].dropna().unique().tolist())
@@ -250,6 +260,11 @@ def plot_condition_violin(
             ax, data_by_group, groups_to_plot, positions=positions,
             compare_pairs=compare_pairs,
             stat_test=stat_test,
+            replicates_by_group=(
+                [data.loc[data[group_col] == g, replicate_col].values
+                 for g in groups_to_plot]
+                if use_replicates else None
+            ),
         )
 
     if title:
@@ -279,6 +294,7 @@ def _draw_pairwise_brackets(
     positions: List[int],
     compare_pairs: Optional[Sequence[Tuple[str, str]]] = None,
     stat_test: str = "tukey",
+    replicates_by_group: Optional[List[np.ndarray]] = None,
 ) -> None:
     """Run a pairwise statistical test and overlay significance brackets.
 
@@ -291,14 +307,19 @@ def _draw_pairwise_brackets(
     stat_test : str, optional
         Which test to run.  One of ``'tukey'`` (default; parametric all-
         pairs Tukey HSD), ``'mannwhitney'`` (pairwise Mann-Whitney U with
-        Bonferroni correction), or ``'kruskal'`` (Kruskal-Wallis omnibus
-        followed by Dunn's pairwise post-hoc with Bonferroni correction).
+        Bonferroni correction), ``'kruskal'`` (Kruskal-Wallis omnibus
+        followed by Dunn's pairwise post-hoc with Bonferroni correction),
+        or ``'mixed'`` (linear mixed-effects model with a random
+        intercept for each biological replicate).
         Test choice is the user's responsibility; for n >= ~10 per group
         with continuous metrics, Tukey is the conventional default; for
         skewed distributions or two-condition designs, Mann-Whitney /
         Kruskal-Wallis are usually preferred.
     compare_pairs
         Optional restriction to specific pairs.
+    replicates_by_group
+        Biological-replicate label of every value in *data_by_group*.
+        Required for ``stat_test='mixed'``.
 
     Brackets are silently skipped when fewer than two groups have at
     least 2 observations or when the requested pair references unknown
@@ -308,11 +329,17 @@ def _draw_pairwise_brackets(
 
     # Build a small long-form frame for the stats helper.
     rows = []
-    for name, vals in zip(group_names, data_by_group):
+    for gi, (name, vals) in enumerate(zip(group_names, data_by_group)):
         if vals is None:
             continue
-        for v in vals:
-            rows.append({"_value": float(v), "_group": name})
+        reps = replicates_by_group[gi] if replicates_by_group is not None else None
+        if reps is not None and len(reps) != len(vals):
+            continue  # placeholder for an empty group
+        for vi, v in enumerate(vals):
+            row = {"_value": float(v), "_group": name}
+            if reps is not None:
+                row["_replicate"] = reps[vi]
+            rows.append(row)
     if len(rows) < 2:
         return
     sub_df = pd.DataFrame(rows)
@@ -324,6 +351,7 @@ def _draw_pairwise_brackets(
         test=stat_test,
         groups=list(group_names),
         pairs=list(compare_pairs) if compare_pairs is not None else None,
+        replicate_col="_replicate",
     )
     if result.empty:
         return

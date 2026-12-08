@@ -105,15 +105,17 @@ def network_burst_metrics(
         nb_pct = _NAN
 
     # ── Network IBI CV ────────────────────────────────────────────────────────
-    if n_nb > 1:
-        # Start-to-start IBI matches NeuralMetric Tools convention.
+    # Needs at least two intervals, i.e. three network bursts.  Intervals are
+    # start-to-start and the standard deviation is the population SD
+    # (divide by n), both matching NeuralMetric Tools convention.
+    if n_nb > 2:
         ibis = np.array([
             network_bursts[i].start_time - network_bursts[i - 1].start_time
             for i in range(1, n_nb)
         ])
         ibi_mean = float(np.mean(ibis))
         network_ibi_cv = (
-            float(np.std(ibis, ddof=1) / ibi_mean)
+            float(np.std(ibis, ddof=0) / ibi_mean)
             if ibi_mean > 0 else _NAN
         )
     else:
@@ -168,10 +170,14 @@ def _collect_spikes_in_window(
 
 
 def _empty_nb_metrics() -> Dict[str, Any]:
-    """Return all-NaN network burst metrics for wells with no network bursts."""
+    """Return network burst metrics for a well with no network bursts.
+
+    The count, frequency and percentage are 0 ("no network bursts" is a
+    true zero for them); all other metrics are NaN (undefined).
+    """
     return {
         "n_network_bursts": 0,
-        "network_burst_freq": _NAN,
+        "network_burst_freq": 0.0,
         "network_burst_duration_avg": _NAN,
         "n_spikes_per_nb_avg": _NAN,
         "mean_isi_within_nb_avg": _NAN,

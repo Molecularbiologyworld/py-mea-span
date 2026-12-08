@@ -213,7 +213,10 @@ def well_burst_metrics(
     dict
         Keys for all 20 Category-2 electrode burst metrics.  All float
         values; counts are int.  NaN is returned for metrics that are
-        undefined (e.g. IBI when an electrode has only one burst).
+        undefined (e.g. IBI when an electrode has only one burst, or the
+        burst duration when the well has no bursts).  When the well has
+        no bursts, the counts, ``burst_freq_avg`` and ``burst_pct_avg``
+        are 0.
     """
     all_bursts: List[Burst] = []
     bursting_eids: List[str] = []
@@ -319,11 +322,16 @@ def well_burst_metrics(
     ibi_avg = float(np.mean(ibi_mean_arr)) if len(ibi_mean_arr) > 0 else _NAN
     bf_avg, _ = _ms(bf_arr)
     icv_avg, _ = _ms(icv_arr)
-    # Divide by total electrodes in well (not just bursting) to match NeuralMetric Tools.
-    if well_spike_dict is not None and len(well_spike_dict) > 0:
-        n_total_elecs = len(well_spike_dict)
+    # Average over every electrode with at least one spike: a spiking
+    # electrode without bursts contributes 0 %, a silent electrode has no
+    # burst percentage and is left out.  Matches NeuralMetric Tools.
+    n_spiking_elecs = (
+        sum(1 for ts in well_spike_dict.values() if len(ts) > 0)
+        if well_spike_dict is not None else 0
+    )
+    if n_spiking_elecs > 0:
         valid_bpct = bpct_arr[np.isfinite(bpct_arr)]
-        bpct_avg = float(np.sum(valid_bpct)) / n_total_elecs if len(valid_bpct) > 0 else _NAN
+        bpct_avg = float(np.sum(valid_bpct)) / n_spiking_elecs if len(valid_bpct) > 0 else _NAN
     else:
         bpct_avg, _ = _ms(bpct_arr)
 
@@ -343,7 +351,12 @@ def well_burst_metrics(
 
 
 def _empty_burst_metrics() -> Dict[str, Any]:
-    """Return all-NaN burst metrics dict for wells with no bursting electrodes."""
+    """Return burst metrics for a well with no bursting electrodes.
+
+    Counts, the burst frequency and the burst percentage are 0, because
+    "no bursts" is a true zero for them.  Durations, intervals, ISIs,
+    ratios and CVs are NaN, because they are undefined without bursts.
+    """
     return {
         "n_bursts": 0,
         "n_bursting_electrodes": 0,
@@ -353,7 +366,7 @@ def _empty_burst_metrics() -> Dict[str, Any]:
         "median_isi_within_burst_avg": _NAN,
         "median_mean_isi_ratio_burst_avg": _NAN,
         "ibi_avg": _NAN,
-        "burst_freq_avg": _NAN,
+        "burst_freq_avg": 0.0,
         "ibi_cv_avg": _NAN,
-        "burst_pct_avg": _NAN,
+        "burst_pct_avg": 0.0,
     }

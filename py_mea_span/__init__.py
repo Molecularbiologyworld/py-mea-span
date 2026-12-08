@@ -2,5 +2,5 @@
 
 from py_mea_span.pipeline import MEAExperiment
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 __all__ = ["MEAExperiment"]

@@ -1223,3 +1223,30 @@ class TestPlotPlateHeatmap:
         empty = pd.DataFrame({"plate": [], "well_id": [], "metric": []})
         with pytest.raises(ValueError, match="No plates"):
             plot_plate_heatmap(empty, "metric")
+
+
+class TestViolinMixedModel:
+    def _df(self):
+        rng = np.random.default_rng(5)
+        rows = []
+        for cond, mu in (("A", 1.0), ("B", 5.0)):
+            for rep in ("B1", "B2", "B3"):
+                for _ in range(4):
+                    rows.append({"condition": cond, "bio_rep": rep, "DIV": 28,
+                                 "m": mu + rng.normal(0, 0.2)})
+        return pd.DataFrame(rows)
+
+    def test_mixed_draws_a_bracket(self):
+        fig = plot_condition_violin(
+            self._df(), "m", time_value=28, stat_test="mixed",
+        )
+        labels = [t.get_text() for t in fig.axes[0].texts]
+        assert any(lbl in ("*", "**", "***", "ns") for lbl in labels)
+        plt.close(fig)
+
+    def test_mixed_without_replicate_column_raises(self):
+        with pytest.raises(ValueError):
+            plot_condition_violin(
+                self._df().drop(columns="bio_rep"), "m",
+                time_value=28, stat_test="mixed",
+            )

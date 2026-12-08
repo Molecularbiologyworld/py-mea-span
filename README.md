@@ -91,6 +91,8 @@ Each `--well` entry follows the form `<plate>_<well>=<condition>[,B<bio>,T<tech>
 
 **Output**: `master.csv` (one row per well per DIV, with metric columns plus condition / bio_rep / tech_rep / batch columns) and a sibling `master.build.sh` containing the command for re-runs.
 
+**Wells with no bursts or network bursts.** Counts, frequencies and percentages are 0 (for example `n_bursts`, `burst_freq_avg`, `network_burst_pct`). Metrics that have no value without events, such as durations, intervals, within-burst ISIs, ratios and CVs, are left empty in the table, and that well is left out of the plots and statistical tests for that metric. The same applies to `mean_sttc` and `isi_cv_avg` when a well has too few active electrodes.
+
 ### Re-using a layout
 
 Three ways to avoid retyping the layout for a follow-up build:
@@ -111,9 +113,9 @@ mea-span show-layout master.csv
 ## Plot subcommands
 
 ```bash
-mea-span plot heatmap     master.csv --metric mean_mfr_active_hz --div 21 --out figs/
-mea-span plot trajectory  master.csv --metric mean_mfr_active_hz --out figs/
-mea-span plot timepoint   master.csv --metric mean_mfr_active_hz --div 21 26 33 --out figs/
+mea-span plot heatmap     master.csv --metric mean_mfr_hz --div 21 --out figs/
+mea-span plot trajectory  master.csv --metric mean_mfr_hz --out figs/
+mea-span plot timepoint   master.csv --metric mean_mfr_hz --div 21 26 33 --out figs/
 mea-span plot pca         master.csv --out figs/
 mea-span plot raster      "recording.spk" --fs-override 12500 --wells A1 --out figs/
 ```
@@ -138,13 +140,14 @@ mea-span plot raster      "recording.spk" --fs-override 12500 --wells A1 --out f
 | `--color GROUP=#HEX` | Colour per condition. Repeatable. Hex codes or matplotlib named colours both work. |
 | `--pool` | Flatten bio/tech replicate hierarchy and treat every well as independent. Default is hierarchical (collapse tech reps within bio rep before stats). |
 | `--figsize W H` | Figure size in inches. Default depends on the plot type. |
+| `--font-scale X` | Multiply the size of all text in the figure by `X` (e.g. `1.3` for larger labels in print). Default 1. |
 | `--out DIR` | Output directory (auto-created). |
 
 ### Flags specific to `plot timepoint` (violins)
 
 | Flag | Effect |
 |---|---|
-| `--test {tukey,mannwhitney,kruskal}` | Statistical test for the significance brackets. Default `tukey` (parametric all-pairs Tukey HSD). `mannwhitney` runs pairwise Mann-Whitney U with Bonferroni correction. `kruskal` runs Kruskal-Wallis omnibus followed by Dunn's pairwise post-hoc. The choice is yours; the package does not auto-select. |
+| `--test {tukey,mannwhitney,kruskal,mixed}` | Statistical test for the significance brackets. Default `tukey` (parametric all-pairs Tukey HSD). `mannwhitney` runs pairwise Mann-Whitney U with Bonferroni correction. `kruskal` runs Kruskal-Wallis omnibus followed by Dunn's pairwise post-hoc. `mixed` fits a linear mixed-effects model that keeps every well and adds a random intercept for each biological replicate (see below). The choice is yours; the package does not auto-select. |
 | `--compare GROUP_A GROUP_B` | Restrict significance brackets to specific pairs. Repeatable. |
 | `--point-hue COL` | Colour individual jitter points by another column (e.g. `batch`). |
 | `--point-color VALUE=#HEX` | Per-value colour palette for `--point-hue`. Repeatable. |
@@ -175,7 +178,7 @@ Run `mea-span plot <subcommand> --help` for the full per-subcommand option list.
 
 ```bash
 mea-span plot timepoint master.csv \
-  --metric mean_mfr_active_hz burst_freq_avg network_burst_freq mean_sttc \
+  --metric mean_mfr_hz burst_freq_avg network_burst_freq mean_sttc \
   --div 21 26 33 \
   --group-order SCRM LGI2_KD4 LGI2_KD5 \
   --color SCRM=green --color LGI2_KD4=lightcoral --color LGI2_KD5=red \
@@ -188,7 +191,7 @@ mea-span plot timepoint master.csv \
 
 ### Pretty axis labels
 
-Axis labels and colour-bar titles render human-readable names (`Mean firing rate (Hz)` rather than `mean_mfr_active_hz`). The CLI flag values still use raw column names, which are easier to type.
+Axis labels and colour-bar titles render human-readable names (`Mean firing rate (Hz)` rather than `mean_mfr_hz`). The CLI flag values still use raw column names, which are easier to type.
 
 ---
 
@@ -198,7 +201,7 @@ Beyond the brackets shown on violin plots, `mea-span stats` writes a long-format
 
 ```bash
 mea-span stats master.csv \
-  --metric mean_mfr_active_hz burst_freq_avg network_burst_freq mean_sttc \
+  --metric mean_mfr_hz burst_freq_avg network_burst_freq mean_sttc \
   --div 28 41 \
   --compare LGI2_KD4 SCRM --compare LGI2_KD5 SCRM \
   --test tukey \
@@ -208,7 +211,19 @@ mea-span stats master.csv \
 
 The output CSV has one row per (metric, time-point, pair) combination, with columns `metric`, `DIV`, `test`, `group_a`, `group_b`, `mean_diff`, `p_adj`, `significance`, `n_a`, `n_b`. Sort by metric and DIV in Excel for a clean supplementary table.
 
-The same `--test` choice (`tukey`, `mannwhitney`, `kruskal`) applies. Significance labels (`*`, `**`, `***`, `ns`) match those used in the figures.
+The same `--test` choice (`tukey`, `mannwhitney`, `kruskal`, `mixed`) applies. Significance labels (`*`, `**`, `***`, `ns`) match those used in the figures.
+
+**Several wells per biological replicate (`--test mixed`).** Wells from the same biological replicate are not independent observations. `--test mixed` keeps every well and fits a linear mixed-effects model with a random intercept for each biological replicate of each condition (the `bio_rep` column, set with `--well PLATE_WELL=COND,Bn` in `mea-span build`). Each difference is tested with degrees of freedom equal to the number of biological replicates minus the number of conditions, and p-values are Holm-adjusted across the compared pairs. The output CSV also gives the 95% confidence interval of each difference.
+
+```bash
+mea-span stats master.csv   --metric network_burst_freq   --div 28   --test mixed   --compare SCRM LGI2_KD4 --compare SCRM LGI2_KD5   --out stats_DIV28.csv
+```
+
+**Repeated recordings of the same wells (`--longitudinal`).** With `--test mixed --longitudinal`, one model is fitted to all selected time points instead of one test per time point. Recording day is a categorical fixed effect, and each well and each biological replicate of each condition has a random intercept. Add `--split-at N` to divide the time points into a period before `N` and a period from `N` onward: the output then gives the difference between conditions in each period (`before`, `after`) and how much the difference changed between the periods (`change`, the condition-by-period interaction). Use `--div-min` / `--div-max` to choose the time window.
+
+```bash
+mea-span stats master.csv   --metric network_burst_freq   --test mixed --longitudinal --split-at 24   --compare SCRM LGI2_KD4 --compare SCRM LGI2_KD5   --out stats_longitudinal.csv
+```
 
 ---
 
@@ -252,7 +267,7 @@ exp.to_csv("results.csv")
 
 exp.plot_heatmap("A1")
 exp.plot_raster("A1")
-exp.plot_trajectory("mean_mfr_active_hz")
+exp.plot_trajectory("mean_mfr_hz")
 ```
 
 The `py_mea_span.stats` module exposes the same statistical functions used by the CLI:

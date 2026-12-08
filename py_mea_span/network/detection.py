@@ -297,7 +297,9 @@ def detect_network_bursts_combined_isi(
        **combined** train.
     3. Each candidate is post-filtered: it is kept only if at least
        ``ceil(participation_threshold × n_electrodes)`` individual electrodes
-       have at least one spike within the candidate window.
+       have at least one spike within the candidate window, where
+       *n_electrodes* is the number of electrodes in *well_spike_dict*,
+       silent electrodes included.
 
     Parameters
     ----------
@@ -314,8 +316,9 @@ def detect_network_bursts_combined_isi(
     min_ibi_s : float, optional
         Minimum inter-network-burst interval.  Default 0.0 s (no merging).
     participation_threshold : float, optional
-        Minimum fraction of electrodes that must contribute at least one spike
-        within the burst window.  Default 0.35.
+        Minimum fraction of the electrodes in the well (silent electrodes
+        included) that must contribute at least one spike within the burst
+        window.  Default 0.35.
     min_electrodes : int, optional
         Minimum number of electrodes required.  Default 2.
 
@@ -332,7 +335,11 @@ def detect_network_bursts_combined_isi(
     if n_electrodes < min_electrodes:
         return []
 
-    threshold_count = math.ceil(participation_threshold * n_electrodes)
+    # The participation threshold is a fraction of all electrodes in the
+    # well, including silent ones (e.g. 35 % of 16 -> at least 6), matching
+    # NeuralMetric Tools.
+    n_total = len(well_spike_dict)
+    threshold_count = math.ceil(participation_threshold * n_total)
 
     combined = np.sort(np.concatenate(list(electrodes.values())))
 
@@ -352,7 +359,7 @@ def detect_network_bursts_combined_isi(
         if len(participating) < threshold_count:
             continue
 
-        peak_frac = len(participating) / n_electrodes
+        peak_frac = len(participating) / n_total
         network_bursts.append(
             NetworkBurst(
                 start_time=t_start,

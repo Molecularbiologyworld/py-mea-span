@@ -267,6 +267,86 @@ class TestEdgeCases:
 
 # ── Real-data smoke test ──────────────────────────────────────────────────────
 
+class TestWellWithoutNetworkBursts:
+    """No network bursts: zero for count, frequency and percentage;
+    undefined (NaN) for everything else."""
+
+    def _metrics(self):
+        from py_mea_span.network.metrics import network_burst_metrics
+        spikes = {"A1_11": np.array([1.0, 5.0, 9.0])}
+        return network_burst_metrics([], spikes, 10.0)
+
+    @pytest.mark.parametrize("key", [
+        "n_network_bursts", "network_burst_freq", "network_burst_pct",
+    ])
+    def test_zero_metrics(self, key):
+        assert self._metrics()[key] == 0
+
+    @pytest.mark.parametrize("key", [
+        "network_burst_duration_avg", "n_spikes_per_nb_avg",
+        "mean_isi_within_nb_avg", "median_isi_within_nb_avg",
+        "median_mean_isi_ratio_nb_avg", "n_elecs_per_nb_avg",
+        "n_spikes_per_nb_per_channel_avg", "network_ibi_cv",
+    ])
+    def test_undefined_metrics(self, key):
+        assert np.isnan(self._metrics()[key])
+
+
+class TestNetworkIbiCv:
+    """Network IBI CV: start-to-start intervals, population SD, and
+    undefined with fewer than three network bursts."""
+
+    @staticmethod
+    def _nb(start, end):
+        return NetworkBurst(start, end, end - start, ["A1_11", "A1_12"], 1.0, 1.0)
+
+    def _cv(self, starts):
+        from py_mea_span.network.metrics import network_burst_metrics
+        spikes = {"A1_11": np.arange(0.0, 100.0, 0.01)}
+        nbs = [self._nb(s, s + 0.5) for s in starts]
+        return network_burst_metrics(nbs, spikes, 100.0)["network_ibi_cv"]
+
+    def test_population_sd(self):
+        # Intervals 10 and 30 s: mean 20, population SD 10 -> CV 0.5
+        # (the sample SD would give 0.707).
+        assert self._cv([0.0, 10.0, 40.0]) == pytest.approx(0.5)
+
+    def test_regular_bursts_give_zero(self):
+        assert self._cv([0.0, 10.0, 20.0, 30.0]) == pytest.approx(0.0)
+
+    @pytest.mark.parametrize("starts", [[5.0], [5.0, 15.0]])
+    def test_undefined_below_three_bursts(self, starts):
+        assert np.isnan(self._cv(starts))
+
+
+class TestCombinedIsiParticipationThreshold:
+    """The participation threshold is a fraction of all electrodes in the
+    well, silent ones included."""
+
+    @staticmethod
+    def _well(n_participating, n_total=16):
+        # Each participating electrode fires 12 spikes inside one 0.5 s
+        # window; the remaining electrodes are silent.
+        from py_mea_span.network.detection import detect_network_bursts_combined_isi
+        spikes = {}
+        for i in range(n_total):
+            eid = f"A1_{i // 4 + 1}{i % 4 + 1}"
+            if i < n_participating:
+                spikes[eid] = 10.0 + np.arange(12) * 0.04 + i * 0.001
+            else:
+                spikes[eid] = np.array([])
+        return detect_network_bursts_combined_isi(spikes, 60.0)
+
+    def test_five_of_sixteen_is_below_35_percent(self):
+        # 5/16 = 31 % -> rejected, even though only 5 electrodes have spikes.
+        assert self._well(5) == []
+
+    def test_six_of_sixteen_passes(self):
+        nbs = self._well(6)
+        assert len(nbs) == 1
+        assert len(nbs[0].participating_electrodes) == 6
+
+
 class TestRealDataSmoke:
     def test_network_detection_on_real_well(self):
         from pathlib import Path

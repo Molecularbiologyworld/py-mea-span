@@ -33,6 +33,7 @@ Usage examples
 """
 
 import argparse
+import contextlib
 import logging
 import re
 import shlex
@@ -226,7 +227,7 @@ _NON_METRIC_COLUMNS = frozenset({
 # pipeline.  Used for plot axis labels / colour-bar titles.
 _METRIC_LABELS: Dict[str, str] = {
     # Activity
-    "mean_mfr_active_hz":              "Mean firing rate (Hz)",
+    "mean_mfr_hz":              "Mean firing rate (Hz)",
     "n_active":                        "N active electrodes",
     "n_spikes":                        "N spikes (total)",
     "isi_cv_avg":                      "ISI CV (avg)",
@@ -264,20 +265,34 @@ def _label_for(metric: str) -> str:
     return _METRIC_LABELS.get(metric, metric)
 
 
-def _fill_metric_nans(df, *, group_col: str, time_col: str):
-    """Replace NaN with 0 in numeric metric columns.
+# Metrics for which "no events" is a true zero: counts, frequencies and
+# percentages.  Every other metric (durations, intervals, ISIs, ratios,
+# CVs, STTC) is undefined without events and stays NaN, so the well is
+# left out of that metric's plots and statistical tests.
+_ZERO_WHEN_NO_EVENTS = frozenset({
+    "n_spikes", "n_active",
+    "n_bursts", "n_bursting_electrodes", "burst_freq_avg", "burst_pct_avg",
+    "n_network_bursts", "network_burst_freq", "network_burst_pct",
+})
 
-    Absence of bursts / network bursts on early DIVs is a true zero —
-    not missing data — so plotting and aggregation should treat it as 0
-    rather than dropping the row.  Identifier columns and the time/group
-    axes are left untouched.
+
+def _fill_metric_nans(df, *, group_col: str, time_col: str):
+    """Replace NaN with 0 in count, frequency and percentage metrics only.
+
+    A well with no bursts has a burst frequency of 0, but its burst
+    duration is undefined rather than 0.  Only the metrics listed in
+    ``_ZERO_WHEN_NO_EVENTS`` are filled; undefined values in all other
+    metrics are kept as NaN and are excluded downstream.  Tables built
+    with earlier versions stored these frequencies as NaN, so the fill
+    is applied when a table is loaded as well as when it is built.
     """
     import pandas as pd
 
-    excluded = set(_NON_METRIC_COLUMNS) | {group_col, time_col}
     cols = [
         c for c in df.columns
-        if c not in excluded and pd.api.types.is_numeric_dtype(df[c])
+        if c in _ZERO_WHEN_NO_EVENTS
+        and c not in (group_col, time_col)
+        and pd.api.types.is_numeric_dtype(df[c])
     ]
     if cols:
         df[cols] = df[cols].fillna(0)
@@ -388,6 +403,16 @@ def _add_plot_raster_parser(pp) -> None:
         ),
     )
     p.add_argument(
+        "--font-scale",
+        type=float,
+        default=1.0,
+        metavar="X",
+        help=(
+            "Multiply the size of all text in the figure by X.  Example: "
+            "--font-scale 1.3 for larger labels in print.  Default: 1."
+        ),
+    )
+    p.add_argument(
         "--out", "-o",
         default="figures/rasters",
         metavar="DIR",
@@ -449,6 +474,16 @@ def _common_csv_args(p: argparse.ArgumentParser) -> None:
         help=(
             "Figure size in inches (width height).  Example: "
             "--figsize 8 4.  Default depends on the plot type."
+        ),
+    )
+    p.add_argument(
+        "--font-scale",
+        type=float,
+        default=1.0,
+        metavar="X",
+        help=(
+            "Multiply the size of all text in the figure by X.  Example: "
+            "--font-scale 1.3 for larger labels in print.  Default: 1."
         ),
     )
     p.add_argument(
@@ -665,7 +700,7 @@ def _add_plot_timepoint_parser(pp) -> None:
     )
     p.add_argument(
         "--test",
-        choices=("tukey", "mannwhitney", "kruskal"),
+        choices=("tukey", "mannwhitney", "kruskal", "mixed"),
         default="tukey",
         help=(
             "Statistical test used for the violin significance brackets.  "
@@ -673,7 +708,10 @@ def _add_plot_timepoint_parser(pp) -> None:
             "family-wise correction.  mannwhitney: pairwise Mann-Whitney U "
             "with Bonferroni correction.  kruskal: Kruskal-Wallis omnibus "
             "followed by Dunn's pairwise post-hoc with Bonferroni "
-            "correction.  The choice is the user's responsibility; the "
+            "correction.  mixed: linear mixed-effects model that keeps "
+            "every well and adds a random intercept for each biological "
+            "replicate (bio_rep column), with Holm correction; every well "
+            "is plotted.  The choice is the user's responsibility; the "
             "package does not auto-select."
         ),
     )
@@ -949,7 +987,7 @@ def _save_figures(exp, fig_dir: Path, asdr_bin_s: float = 0.2) -> None:
     if exp.metadata is not None:
         js = exp.joined_summary()
         if "condition" in js.columns and "DIV" in js.columns:
-            for metric in ("mean_mfr_active_hz", "mean_sttc", "network_burst_freq"):
+            for metric in ("mean_mfr_hz", "mean_sttc", "network_burst_freq"):
                 try:
                     fig = exp.plot_trajectory(metric)
                     fig.savefig(
@@ -988,7 +1026,53 @@ def _cmd_plot(args: argparse.Namespace) -> int:
         "timepoint":  _cmd_plot_timepoint,
         "pca":        _cmd_plot_pca,
     }
-    return dispatch[args.plot_type](args)
+    scale = getattr(args, "font_scale", None)
+    scale = 1.0 if scale is None else float(scale)
+    if scale <= 0:
+        log.error("--font-scale must be greater than 0.")
+        return 1
+    with _scaled_fonts(scale):
+        return dispatch[args.plot_type](args)
+
+
+@contextlib.contextmanager
+def _scaled_fonts(scale: float):
+    """Multiply the size of all text in every figure saved inside the block.
+
+    The text is resized just before a figure is written, so the option
+    works the same way for every plot type.  The layout is then
+    recomputed where the figure allows it, so that larger labels do not
+    overlap the panels.
+    """
+    if scale == 1.0:
+        yield
+        return
+
+    import warnings
+    from matplotlib.figure import Figure
+    from matplotlib.text import Text
+
+    original = Figure.savefig
+
+    def savefig(self, *a, **kw):
+        if not getattr(self, "_mea_span_fonts_scaled", False):
+            for text in self.findobj(Text):
+                text.set_fontsize(text.get_fontsize() * scale)
+            self._mea_span_fonts_scaled = True
+            if self.get_layout_engine() is None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        self.tight_layout()
+                    except Exception:  # noqa: BLE001 - layout is optional
+                        pass
+        return original(self, *a, **kw)
+
+    Figure.savefig = savefig
+    try:
+        yield
+    finally:
+        Figure.savefig = original
 
 
 def _build_recording_experiment(args: argparse.Namespace, *, with_burst: bool):
@@ -1194,8 +1278,8 @@ def _load_summary_csv(args: argparse.Namespace):
             log.error("No rows left after filter '%s'.", spec)
             return None
 
-    # Fill NaN metric values with 0 — biologically, no bursts means a
-    # true zero rate, not missing data.
+    # No bursts means a true zero for counts, frequencies and percentages;
+    # other metrics stay undefined (NaN).
     df = _fill_metric_nans(df, group_col=args.group_col, time_col=args.time_col)
     return df
 
@@ -1401,6 +1485,20 @@ def _resolve_shape_map(args):
     return out
 
 
+def _check_mixed_test(df, args) -> bool:
+    """Return True when --test mixed can run on *df*; log why not otherwise."""
+    if getattr(args, "test", None) != "mixed":
+        return True
+    if "bio_rep" not in df.columns or df["bio_rep"].isna().all():
+        log.error(
+            "--test mixed needs a 'bio_rep' column that says which "
+            "biological replicate each well belongs to.  Set it with "
+            "--well PLATE_WELL=COND,Bn when building the table."
+        )
+        return False
+    return True
+
+
 def _maybe_aggregate_replicates(df, *, pool: bool, group_col: str, time_col: str):
     """Hierarchical replicate aggregation, unless --pool is set.
 
@@ -1532,8 +1630,11 @@ def _cmd_plot_trajectory(args: argparse.Namespace) -> int:
         log.error("%s", exc)
         return 1
 
+    if not _check_mixed_test(df, args):
+        return 1
     df = _maybe_aggregate_replicates(
-        df, pool=getattr(args, "pool", False),
+        df,
+        pool=getattr(args, "pool", False) or getattr(args, "test", None) == "mixed",
         group_col=args.group_col, time_col=args.time_col,
     )
 
@@ -1599,8 +1700,11 @@ def _cmd_plot_timepoint(args: argparse.Namespace) -> int:
         log.error("%s", exc)
         return 1
 
+    if not _check_mixed_test(df, args):
+        return 1
     df = _maybe_aggregate_replicates(
-        df, pool=getattr(args, "pool", False),
+        df,
+        pool=getattr(args, "pool", False) or getattr(args, "test", None) == "mixed",
         group_col=args.group_col, time_col=args.time_col,
     )
 
@@ -1708,14 +1812,25 @@ def _cmd_plot_pca(args: argparse.Namespace) -> int:
         log.error("%s", exc)
         return 1
 
+    if not _check_mixed_test(df, args):
+        return 1
     df = _maybe_aggregate_replicates(
-        df, pool=getattr(args, "pool", False),
+        df,
+        pool=getattr(args, "pool", False) or getattr(args, "test", None) == "mixed",
         group_col=args.group_col, time_col=args.time_col,
     )
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     log.info("Output directory: %s", out_dir)
+
+    n_undefined = int(df[metrics].isna().any(axis=1).sum())
+    if n_undefined:
+        log.info(
+            "PCA leaves out %d of %d rows with an undefined value in at "
+            "least one metric (for example, a burst duration when there "
+            "are no bursts).", n_undefined, len(df),
+        )
 
     import matplotlib
     matplotlib.use("Agg")
@@ -2110,9 +2225,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
     else:
         df["tech_rep"] = df["tech_rep"].fillna("T1")
 
-    # Fill NaN metric values with 0 — absence of bursts / network bursts
-    # is a true zero, not missing data.  Use 'condition' / 'DIV' as the
-    # group/time axes (those are what the plot subcommands default to).
+    # No bursts / network bursts is a true zero for counts, frequencies
+    # and percentages; other metrics stay undefined (NaN).  Use
+    # 'condition' / 'DIV' as the group/time axes (those are what the plot
+    # subcommands default to).
     df = _fill_metric_nans(df, group_col="condition", time_col="DIV")
 
     out_path = Path(args.out)
@@ -2283,12 +2399,16 @@ def _add_stats_parser(sub) -> None:
     )
     p.add_argument(
         "--test",
-        choices=("tukey", "mannwhitney", "kruskal"),
+        choices=("tukey", "mannwhitney", "kruskal", "mixed"),
         default="tukey",
         help=(
             "Which statistical test to run.  Default: tukey (Tukey HSD "
             "pairwise, parametric, all-pairs).  mannwhitney auto-selects "
-            "for 2 groups; kruskal for 3+ groups."
+            "for 2 groups; kruskal for 3+ groups.  mixed: linear "
+            "mixed-effects model that keeps every well and adds a random "
+            "intercept for each biological replicate (bio_rep column), "
+            "with Holm correction; the output also gives the 95%% "
+            "confidence interval of each difference."
         ),
     )
     p.add_argument(
@@ -2299,8 +2419,33 @@ def _add_stats_parser(sub) -> None:
         metavar=("GROUP_A", "GROUP_B"),
         help=(
             "Restrict pairwise comparisons to specific pairs.  Repeatable. "
-            "Only used by --test=tukey.  Example: --compare LGI2_KD4 SCRM "
+            "Used by --test=tukey and --test=mixed.  Example: --compare LGI2_KD4 SCRM "
             "--compare LGI2_KD5 SCRM."
+        ),
+    )
+    p.add_argument(
+        "--longitudinal",
+        action="store_true",
+        help=(
+            "With --test mixed: fit one model to all selected time points "
+            "instead of one test per time point.  Recording day is a "
+            "fixed effect, and each well and each biological replicate "
+            "of each condition has a random intercept, so repeated "
+            "recordings of the same wells are accounted for.  Use "
+            "--div-min/--div-max to choose the time window."
+        ),
+    )
+    p.add_argument(
+        "--split-at",
+        type=float,
+        default=None,
+        metavar="N",
+        help=(
+            "With --longitudinal: divide the time points into a period "
+            "before N and a period from N onward.  The output gives the "
+            "difference between conditions in each period (before, "
+            "after) and how much the difference changed between them "
+            "(change; the condition-by-period interaction)."
         ),
     )
     p.add_argument(
@@ -2346,8 +2491,17 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     else:
         groups = sorted(df[args.group_col].dropna().unique().tolist())
 
+    if getattr(args, "split_at", None) is not None and not args.longitudinal:
+        log.error("--split-at needs --longitudinal.")
+        return 1
+    if getattr(args, "longitudinal", False) and args.test != "mixed":
+        log.error("--longitudinal needs --test mixed.")
+        return 1
+    if not _check_mixed_test(df, args):
+        return 1
     df = _maybe_aggregate_replicates(
-        df, pool=getattr(args, "pool", False),
+        df,
+        pool=getattr(args, "pool", False) or getattr(args, "test", None) == "mixed",
         group_col=args.group_col, time_col=args.time_col,
     )
 
@@ -2362,6 +2516,9 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         [tuple(p) for p in args.compare] if getattr(args, "compare", None)
         else None
     )
+
+    if getattr(args, "longitudinal", False):
+        return _stats_longitudinal(df, args, metrics, groups, compare_pairs)
 
     rows: List[Dict[str, object]] = []
     for metric in metrics:
@@ -2378,6 +2535,12 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 pairs=compare_pairs,
             )
             if res.empty:
+                if metric in sub.columns and sub[metric].isna().any():
+                    log.warning(
+                        "No test for %s at %s=%s: fewer than two groups "
+                        "have at least two defined values (undefined "
+                        "values are excluded).", metric, args.time_col, tv,
+                    )
                 continue
             # Per-group n for the rows we're emitting.
             n_per_group: Dict[str, int] = {
@@ -2388,6 +2551,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 "tukey":       "tukey_hsd",
                 "mannwhitney": "mannwhitney_pairwise",
                 "kruskal":     "kruskal_dunn_pairwise",
+                "mixed":       "mixed_model_holm",
             }.get(args.test, args.test)
             for _, row in res.iterrows():
                 ga, gb = row["group_a"], row["group_b"]
@@ -2404,6 +2568,13 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                     "n_a":           n_per_group.get(ga, 0),
                     "n_b":           n_per_group.get(gb, 0),
                 })
+                if args.test == "mixed":
+                    rows[-1].update({
+                        "ci_low":  float(row["ci_low"]),
+                        "ci_high": float(row["ci_high"]),
+                        "df":      int(row["df"]),
+                        "p_unadjusted": float(row["p_value"]),
+                    })
 
     if not rows:
         log.error("No statistical results were produced.  Check your --metric, "
@@ -2416,6 +2587,72 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     out_df.to_csv(out_path, index=False, float_format="%.6f")
     log.info("Saved %d rows of statistical results to %s",
              len(out_df), out_path)
+    return 0
+
+
+def _stats_longitudinal(df, args, metrics, groups, compare_pairs) -> int:
+    """Run ``stats --test mixed --longitudinal`` and write the CSV."""
+    import pandas as pd
+    from py_mea_span.stats.compare import mixed_model_longitudinal
+
+    if args.time_col not in df.columns:
+        log.error("--longitudinal needs the time column '%s'.", args.time_col)
+        return 1
+    if args.div is not None:
+        df = df[df[args.time_col].isin(list(args.div))]
+    time_values = sorted(df[args.time_col].dropna().unique().tolist())
+    if len(time_values) < 2:
+        log.error("--longitudinal needs at least two time points.")
+        return 1
+
+    rows: List[Dict[str, object]] = []
+    for metric in metrics:
+        try:
+            res = mixed_model_longitudinal(
+                df, metric,
+                time_col=args.time_col, group_col=args.group_col,
+                split_at=args.split_at, groups=groups, pairs=compare_pairs,
+            )
+        except ValueError as exc:
+            log.error("%s: %s", metric, exc)
+            return 1
+        if res.empty:
+            log.warning("No longitudinal model for %s: too few conditions "
+                        "or biological replicates with data.", metric)
+            continue
+        sub = df[df[metric].notna()]
+        for _, row in res.iterrows():
+            p_adj = float(row["p_adj"])
+            rows.append({
+                "metric":        metric,
+                "test":          "mixed_model_longitudinal_holm",
+                f"{args.time_col}_min": min(time_values),
+                f"{args.time_col}_max": max(time_values),
+                "split_at":      args.split_at,
+                "term":          row["term"],
+                "group_a":       row["group_a"],
+                "group_b":       row["group_b"],
+                "mean_diff":     float(row["mean_diff"]),
+                "p_adj":         p_adj,
+                "significance":  _significance_label_text(p_adj),
+                "ci_low":        float(row["ci_low"]),
+                "ci_high":       float(row["ci_high"]),
+                "df":            int(row["df"]),
+                "p_unadjusted":  float(row["p_value"]),
+                "n_observations": int(
+                    sub[args.group_col].isin(
+                        [row["group_a"], row["group_b"]]).sum()),
+            })
+
+    if not rows:
+        log.error("No statistical results were produced.  Check your --metric, "
+                  "--div-min/--div-max, --filter and --group-order arguments.")
+        return 1
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out_path, index=False, float_format="%.6f")
+    log.info("Saved %d rows of statistical results to %s", len(rows), out_path)
     return 0
 
 

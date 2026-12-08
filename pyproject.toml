@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "py-mea-span"
-version = "0.6.0"
+version = "0.7.0"
 description = "End-to-end multi-electrode array (MEA) analysis for .spk files"
 readme = "README.md"
 license = { text = "MIT" }

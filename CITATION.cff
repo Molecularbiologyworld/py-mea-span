@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "py-mea-span: end-to-end multi-electrode array analysis for .spk files"
-version: 0.6.0
-date-released: 2026-10-16
+version: 0.7.0
+date-released: 2026-12-08
 license: MIT
 repository-code: "https://github.com/Molecularbiologyworld/py-mea-span"
 doi: "10.5281/zenodo.19350374"
@@ -11,7 +11,7 @@ url: "https://doi.org/10.5281/zenodo.19350374"
 abstract: >
   py-mea-span is an open-source Python package for end-to-end analysis
   of multi-electrode array (MEA) recordings stored as .spk files. It
-  provides direct parsing of raw .spk binary files,
+  provides direct parsing of .spk binary files,
   spike and burst metrics, network burst detection, spike-train
   synchrony (STTC), statistical comparison tools, and publication-ready
   visualisations — all accessible through a high-level Python API and

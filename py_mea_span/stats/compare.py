@@ -3,7 +3,7 @@ stats/compare.py
 ================
 Statistical comparison tools for MEA experiment data.
 
-Four levels of analysis are provided:
+Six levels of analysis are provided:
 
 1. **Group comparison** (:func:`compare_conditions`)
    Two conditions, Mann-Whitney U with rank-biserial r.
@@ -19,7 +19,16 @@ Four levels of analysis are provided:
    ICC(2,k) for assessing electrode-to-electrode or well-to-well
    consistency within a condition, via ``pingouin``.
 
-4. **Longitudinal mixed-effects model** (:func:`longitudinal_model`)
+4. **Pairwise mixed-effects model** (:func:`mixed_model_pairwise`)
+   Linear mixed-effects model with a random intercept for each
+   biological replicate, for designs with several wells per replicate.
+
+5. **Repeated-recordings mixed-effects model**
+   (:func:`mixed_model_longitudinal`)
+   One model for all time points, with random intercepts for wells and
+   biological replicates; optionally compares two periods.
+
+6. **Longitudinal mixed-effects model** (:func:`longitudinal_model`)
    Linear mixed-effects model with a time x group interaction term
    (``statsmodels`` MixedLM), returning the full coefficient table.
 
@@ -28,6 +37,8 @@ Public API
 CompareResult  (namedtuple)
 compare_conditions(df, metric, group_col, test='mannwhitney')
 tukey_hsd_pairwise(df, metric, group_col, ...)
+mixed_model_pairwise(df, metric, group_col, replicate_col, ...)
+mixed_model_longitudinal(df, metric, time_col, group_col, replicate_col, ...)
 compute_icc(df, metric, targets_col, raters_col)
 longitudinal_model(df, metric, time_col, group_col, subject_col)
 """
@@ -39,6 +50,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from scipy.stats import mannwhitneyu, kruskal, norm, rankdata, tukey_hsd
+from scipy.stats import t as student_t
 
 # ── Result container ──────────────────────────────────────────────────────────
 
@@ -272,6 +284,336 @@ def tukey_hsd_pairwise(
     return pd.DataFrame(rows, columns=["group_a", "group_b", "mean_diff", "p_adj"])
 
 
+def mixed_model_pairwise(
+    df: pd.DataFrame,
+    metric: str,
+    *,
+    group_col: str = "condition",
+    replicate_col: str = "bio_rep",
+    groups: Optional[Sequence[str]] = None,
+    pairs: Optional[Sequence[Tuple[str, str]]] = None,
+) -> pd.DataFrame:
+    """Compare conditions with a linear mixed-effects model.
+
+    Use this when each biological replicate contributes several wells.
+    Wells from the same replicate are not independent observations, so
+    the model keeps every well but adds a random intercept for each
+    biological replicate of each condition::
+
+        metric ~ condition + (1 | condition:replicate)
+
+    The model is fitted by restricted maximum likelihood
+    (``statsmodels`` MixedLM).  Each pairwise difference is tested with
+    a t statistic whose degrees of freedom are the number of biological
+    replicates minus the number of conditions.  For a balanced design
+    this is the same test as comparing the replicate means.  P-values
+    are adjusted across the tested pairs with the Holm method.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        One row per well.  Must contain *metric*, *group_col* and
+        *replicate_col*.
+    metric : str
+        Numeric column to compare.
+    group_col : str, optional
+        Column holding the condition label.  Default ``'condition'``.
+    replicate_col : str, optional
+        Column holding the biological-replicate label.  The same label
+        may be used in several conditions.  Default ``'bio_rep'``.
+    groups : sequence of str, optional
+        Subset and ordering of conditions.  Default: all, sorted.
+    pairs : sequence of (str, str), optional
+        Restrict the comparisons to these pairs.  Default: every pair.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per pair with columns ``group_a``, ``group_b``,
+        ``mean_diff`` (*group_a* minus *group_b*), ``p_adj``,
+        ``ci_low``, ``ci_high`` (95% confidence interval of
+        ``mean_diff``), ``std_err``, ``df`` and ``p_value``
+        (unadjusted).  Empty when fewer than two conditions have data
+        or when there are too few biological replicates to test.
+
+    Raises
+    ------
+    ImportError
+        If ``statsmodels`` is not installed.
+    ValueError
+        If a required column is missing.
+    """
+    try:
+        import statsmodels.formula.api as smf
+    except ImportError as exc:
+        raise ImportError(
+            "statsmodels is required for mixed_model_pairwise(). "
+            "Install it with: pip install statsmodels"
+        ) from exc
+    import warnings
+
+    columns = ["group_a", "group_b", "mean_diff", "p_adj",
+               "ci_low", "ci_high", "std_err", "df", "p_value"]
+    _check_columns(df, [metric, group_col, replicate_col])
+
+    data = df[[metric, group_col, replicate_col]].dropna()
+    all_groups = sorted(data[group_col].unique().tolist())
+    wanted_groups = [g for g in (groups if groups is not None else all_groups)
+                     if g in all_groups]
+    data = data[data[group_col].isin(wanted_groups)]
+    if len(wanted_groups) < 2:
+        return pd.DataFrame(columns=columns)
+
+    data = pd.DataFrame({
+        "_y": data[metric].astype(float).to_numpy(),
+        "_g": pd.Categorical(data[group_col], categories=wanted_groups),
+        "_unit": (data[group_col].astype(str) + "|"
+                  + data[replicate_col].astype(str)).to_numpy(),
+    })
+    n_units = data["_unit"].nunique()
+    dof = n_units - len(wanted_groups)
+    if dof < 1:
+        return pd.DataFrame(columns=columns)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit = smf.mixedlm("_y ~ 0 + _g", data, groups=data["_unit"]).fit(reml=True)
+
+    names = list(fit.model.exog_names)
+    beta = np.asarray(fit.fe_params)
+    cov = np.asarray(fit.cov_params())[:len(names), :len(names)]
+    idx = {g: names.index(f"_g[{g}]") for g in wanted_groups}
+
+    rows = []
+    for ga, gb in _resolve_pairs(wanted_groups, pairs):
+        contrast = np.zeros(len(names))
+        contrast[idx[ga]] = 1.0
+        contrast[idx[gb]] = -1.0
+        diff = float(contrast @ beta)
+        se = float(np.sqrt(contrast @ cov @ contrast))
+        if not np.isfinite(se) or se <= 0:
+            continue
+        p = float(2 * student_t.sf(abs(diff / se), dof))
+        half = float(student_t.ppf(0.975, dof)) * se
+        rows.append({
+            "group_a": ga, "group_b": gb, "mean_diff": diff, "p_adj": p,
+            "ci_low": diff - half, "ci_high": diff + half,
+            "std_err": se, "df": dof, "p_value": p,
+        })
+    if not rows:
+        return pd.DataFrame(columns=columns)
+
+    _holm_adjust(rows)   # across the tested pairs
+    return pd.DataFrame(rows, columns=columns)
+
+
+def mixed_model_longitudinal(
+    df: pd.DataFrame,
+    metric: str,
+    *,
+    time_col: str = "DIV",
+    group_col: str = "condition",
+    replicate_col: str = "bio_rep",
+    well_cols: Sequence[str] = ("plate", "well_id"),
+    split_at: Optional[float] = None,
+    groups: Optional[Sequence[str]] = None,
+    pairs: Optional[Sequence[Tuple[str, str]]] = None,
+) -> pd.DataFrame:
+    """Compare conditions across repeated recordings of the same wells.
+
+    One linear mixed-effects model is fitted to every well at every
+    time point.  Recording day is a categorical fixed effect, so no
+    shape is assumed for the time course.  Repeated recordings are
+    handled with a random intercept for each well and a random
+    intercept for each culture (one biological replicate of one
+    condition).
+
+    Without *split_at* the model estimates one difference between
+    conditions over all time points (term ``'overall'``).
+
+    With *split_at* the time points are divided into two periods,
+    before *split_at* and from *split_at* onward.  The model estimates
+    the difference between conditions in each period (terms
+    ``'before'`` and ``'after'``) and how much the difference changed
+    between the periods (term ``'change'``, the condition-by-period
+    interaction).  Each culture also gets a random change between the
+    periods, so the interaction is judged against the variation between
+    biological replicates.
+
+    Every estimate is tested with a t statistic whose degrees of
+    freedom are the number of cultures minus the number of conditions.
+    P-values are adjusted with the Holm method across the tested pairs,
+    separately for each term.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        One row per well per time point.
+    metric : str
+        Numeric column to compare.
+    time_col : str, optional
+        Column holding the recording day.  Default ``'DIV'``.
+    group_col : str, optional
+        Column holding the condition label.  Default ``'condition'``.
+    replicate_col : str, optional
+        Column holding the biological-replicate label.  Default
+        ``'bio_rep'``.
+    well_cols : sequence of str, optional
+        Columns that together identify a well across recordings.
+        Columns not present in *df* are ignored.  Default
+        ``('plate', 'well_id')``.
+    split_at : float, optional
+        First time point of the second period.
+    groups : sequence of str, optional
+        Subset and ordering of conditions.  Default: all, sorted.
+    pairs : sequence of (str, str), optional
+        Restrict the comparisons to these pairs.  Default: every pair.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per pair and term with columns ``term``, ``group_a``,
+        ``group_b``, ``mean_diff`` (*group_a* minus *group_b*),
+        ``p_adj``, ``ci_low``, ``ci_high``, ``std_err``, ``df`` and
+        ``p_value`` (unadjusted).  Empty when the model cannot be
+        fitted (fewer than two conditions, or too few biological
+        replicates).
+
+    Raises
+    ------
+    ImportError
+        If ``statsmodels`` is not installed.
+    ValueError
+        If a required column is missing, or *split_at* leaves one
+        period without data.
+    """
+    try:
+        import statsmodels.formula.api as smf
+    except ImportError as exc:
+        raise ImportError(
+            "statsmodels is required for mixed_model_longitudinal(). "
+            "Install it with: pip install statsmodels"
+        ) from exc
+    import warnings
+
+    columns = ["term", "group_a", "group_b", "mean_diff", "p_adj",
+               "ci_low", "ci_high", "std_err", "df", "p_value"]
+    well_cols = [c for c in well_cols if c in df.columns]
+    if not well_cols:
+        raise ValueError(
+            "No column identifies the wells; pass well_cols."
+        )
+    _check_columns(df, [metric, time_col, group_col, replicate_col])
+
+    data = df[[metric, time_col, group_col, replicate_col] + well_cols]
+    data = data.dropna(subset=[metric, time_col, group_col, replicate_col])
+    all_groups = sorted(data[group_col].unique().tolist())
+    wanted_groups = [g for g in (groups if groups is not None else all_groups)
+                     if g in all_groups]
+    data = data[data[group_col].isin(wanted_groups)]
+    if len(wanted_groups) < 2:
+        return pd.DataFrame(columns=columns)
+
+    group = data[group_col].astype(str).to_numpy()
+    culture = group + "|" + data[replicate_col].astype(str).to_numpy()
+    well = culture.copy()
+    for c in well_cols:
+        well = well + "|" + data[c].astype(str).to_numpy()
+    time = data[time_col].astype(float).to_numpy()
+
+    dof = len(set(culture)) - len(wanted_groups)
+    if dof < 1:
+        return pd.DataFrame(columns=columns)
+
+    frame = {"_y": data[metric].astype(float).to_numpy(),
+             "_culture": culture, "_well": well}
+    fixed: List[str] = []
+    for i, tv in enumerate(sorted(set(time))):
+        frame[f"_t{i}"] = (time == tv).astype(float)
+        fixed.append(f"_t{i}")
+
+    if split_at is None:
+        periods = {"overall": np.ones(len(time), dtype=bool)}
+    else:
+        after = time >= float(split_at)
+        if after.all() or not after.any():
+            raise ValueError(
+                f"split_at={split_at} leaves one period without data."
+            )
+        periods = {"before": ~after, "after": after}
+        frame["_after"] = after.astype(float)
+
+    # The first condition is the reference; every other condition gets
+    # one coefficient per period (its difference from the reference).
+    coef_name: Dict[Tuple[str, str], str] = {}
+    for gi, g in enumerate(wanted_groups[1:]):
+        for pi, (pname, mask) in enumerate(periods.items()):
+            name = f"_g{gi}p{pi}"
+            frame[name] = ((group == str(g)) & mask).astype(float)
+            fixed.append(name)
+            coef_name[(g, pname)] = name
+    frame = pd.DataFrame(frame)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fit = smf.mixedlm(
+                "_y ~ 0 + " + " + ".join(fixed), frame,
+                groups=frame["_culture"],
+                re_formula="~ _after" if split_at is not None else None,
+                vc_formula={"well": "0 + C(_well)"},
+            ).fit(reml=True)
+    except Exception as exc:
+        raise ValueError(
+            f"The mixed-effects model could not be fitted: {exc}"
+        ) from exc
+
+    names = list(fit.model.exog_names)
+    beta = np.asarray(fit.fe_params)
+    cov = np.asarray(fit.cov_params())[:len(names), :len(names)]
+
+    def _contrast(ga: str, gb: str, pname: str) -> np.ndarray:
+        c = np.zeros(len(names))
+        for g, sign in ((ga, 1.0), (gb, -1.0)):
+            if (g, pname) in coef_name:
+                c[names.index(coef_name[(g, pname)])] += sign
+        return c
+
+    terms = list(periods) + (["change"] if split_at is not None else [])
+    crit = float(student_t.ppf(0.975, dof))
+    rows = []
+    for term in terms:
+        term_rows = []
+        for ga, gb in _resolve_pairs(wanted_groups, pairs):
+            if term == "change":
+                c = _contrast(ga, gb, "after") - _contrast(ga, gb, "before")
+            else:
+                c = _contrast(ga, gb, term)
+            diff = float(c @ beta)
+            se = float(np.sqrt(c @ cov @ c))
+            if not np.isfinite(se) or se <= 0:
+                continue
+            p = float(2 * student_t.sf(abs(diff / se), dof))
+            term_rows.append({
+                "term": term, "group_a": ga, "group_b": gb,
+                "mean_diff": diff, "p_adj": p,
+                "ci_low": diff - crit * se, "ci_high": diff + crit * se,
+                "std_err": se, "df": dof, "p_value": p,
+            })
+        _holm_adjust(term_rows)
+        rows.extend(term_rows)
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _holm_adjust(rows: List[Dict]) -> None:
+    """Set ``p_adj`` in *rows* to the Holm-adjusted ``p_value``."""
+    order = np.argsort([r["p_value"] for r in rows])
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (len(rows) - rank) * rows[i]["p_value"]))
+        rows[i]["p_adj"] = running
+
+
 def pairwise_test(
     df: pd.DataFrame,
     metric: str,
@@ -280,8 +622,9 @@ def pairwise_test(
     test: str = "tukey",
     groups: Optional[Sequence[str]] = None,
     pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    replicate_col: str = "bio_rep",
 ) -> pd.DataFrame:
-    """Run pairwise comparisons under one of three tests.
+    """Run pairwise comparisons under one of four tests.
 
     Dispatches to the underlying implementation based on *test* and
     returns a uniformly shaped DataFrame so downstream code (e.g.
@@ -295,12 +638,19 @@ def pairwise_test(
         One of ``'tukey'`` (default), ``'mannwhitney'`` (pairwise
         Mann-Whitney U with Bonferroni correction across the requested
         pairs), or ``'kruskal'`` (Kruskal-Wallis omnibus followed by
-        Dunn's pairwise post-hoc with Bonferroni correction).
+        Dunn's pairwise post-hoc with Bonferroni correction), or
+        ``'mixed'`` (linear mixed-effects model with a random intercept
+        for each biological replicate; see
+        :func:`mixed_model_pairwise`).
+    replicate_col : str, optional
+        Biological-replicate column, used only by ``test='mixed'``.
 
     Returns
     -------
     pd.DataFrame
-        Columns ``group_a``, ``group_b``, ``mean_diff``, ``p_adj``.
+        Columns ``group_a``, ``group_b``, ``mean_diff``, ``p_adj``
+        (``test='mixed'`` adds the confidence interval and related
+        columns).
         ``mean_diff`` is the mean of *group_a* minus *group_b*
         (always present, even for non-parametric tests where it is
         descriptive only).
@@ -308,7 +658,7 @@ def pairwise_test(
     Raises
     ------
     ValueError
-        If *test* is not one of the three supported values, or if
+        If *test* is not one of the four supported values, or if
         *metric* / *group_col* is missing from *df*.
     """
     if test == "tukey":
@@ -323,9 +673,14 @@ def pairwise_test(
         return _pairwise_kruskal_dunn(
             df, metric, group_col=group_col, groups=groups, pairs=pairs,
         )
+    if test == "mixed":
+        return mixed_model_pairwise(
+            df, metric, group_col=group_col, replicate_col=replicate_col,
+            groups=groups, pairs=pairs,
+        )
     raise ValueError(
         f"Unknown test '{test}'.  Choose from "
-        "'tukey', 'mannwhitney', 'kruskal'."
+        "'tukey', 'mannwhitney', 'kruskal', 'mixed'."
     )
 
 

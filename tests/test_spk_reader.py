@@ -246,6 +246,14 @@ class TestSyntheticSpkRoundTrip:
         _, total = load_spikes_from_spk(spk_file)
         assert abs(total - 2.0) < 1e-9
 
+    def test_total_time_rounds_up_to_whole_second(self, tmp_path: Path):
+        # Last spike at 2.4 s -> duration 3 s; the spike itself is kept.
+        p = tmp_path / "frac.spk"
+        p.write_bytes(build_synthetic_spk(spike_samples=[12_500, 30_000]))
+        result, total = load_spikes_from_spk(p)
+        assert total == 3.0
+        np.testing.assert_array_almost_equal(result["A1_11"], [1.0, 2.4])
+
     def test_timestamps_sorted(self, spk_file: Path):
         result, _ = load_spikes_from_spk(spk_file)
         ts = result["A1_11"]
@@ -391,3 +399,75 @@ class TestMultipleSpikes:
             ts, [float(i) for i in range(1, 11)], decimal=6
         )
         assert abs(total - 10.0) < 1e-9
+
+
+# ── Combined header entry (header version 1.3) ───────────────────────────────
+
+def _with_combined_header(fs: float, n_samp: int = 19,
+                          hdr_n_samp: int | None = None,
+                          spike_samples=(25_000,)) -> bytes:
+    """Synthetic file whose acquisition settings sit in a 0x07 entry."""
+    data = bytearray(build_synthetic_spk(
+        spike_samples=list(spike_samples), fs=99.0, n_samp=n_samp))
+    # The 64-byte BlockVectorHeader content starts after the 16-byte
+    # ChannelArray; overwrite it with a combined header and retype the slot.
+    start = 1022 + 16
+    combined = bytearray(64)
+    struct.pack_into("<HHHH", combined, 0, 1, 1, 1, 0)
+    struct.pack_into("<d", combined, 8, fs)
+    struct.pack_into("<d", combined, 16, 5.5e-8)
+    struct.pack_into("<I", combined, 24, 1)
+    struct.pack_into("<I", combined, 32, n_samp if hdr_n_samp is None else hdr_n_samp)
+    struct.pack_into("<I", combined, 40, 30)
+    data[start:start + 64] = combined
+    struct.pack_into("<Q", data, 42, (0x07 << 56) | 64)
+    struct.pack_into("<H", data, 12, 3)          # header minor version
+    return bytes(data)
+
+
+class TestCombinedHeader:
+    def test_sampling_frequency_read_from_combined_header(self, tmp_path: Path):
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(fs=25_000.0))
+        result, _ = load_spikes_from_spk(p)
+        # StartingSample 25000 at 25 kHz -> 1.0 s (the fallback would
+        # assume 12.5 kHz and give 2.0 s).
+        np.testing.assert_almost_equal(result["A1_11"][0], 1.0, decimal=6)
+
+    def test_no_warning_when_combined_header_is_read(self, tmp_path: Path, caplog):
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(fs=12_500.0))
+        with caplog.at_level("WARNING"):
+            load_spikes_from_spk(p)
+        assert "not found" not in caplog.text
+
+    def test_fs_override_still_wins(self, tmp_path: Path):
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(fs=25_000.0))
+        result, _ = load_spikes_from_spk(p, fs_override=12_500.0)
+        np.testing.assert_almost_equal(result["A1_11"][0], 2.0, decimal=6)
+
+    def test_record_size_taken_from_combined_header(self, tmp_path: Path):
+        # n_samp=10 gives a 50-byte record, which the fallback cannot guess.
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(
+            fs=12_500.0, n_samp=10, spike_samples=(12_500, 25_000, 37_500)))
+        result, _ = load_spikes_from_spk(p)
+        np.testing.assert_allclose(result["A1_11"], [1.0, 2.0, 3.0], atol=1e-6)
+
+    def test_implausible_combined_header_falls_back(self, tmp_path: Path, caplog):
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(fs=5.0))
+        with caplog.at_level("WARNING"):
+            result, _ = load_spikes_from_spk(p)
+        assert "not found" in caplog.text
+        np.testing.assert_almost_equal(result["A1_11"][0], 2.0, decimal=6)
+
+    def test_header_that_does_not_fit_data_is_ignored(self, tmp_path: Path, caplog):
+        # Header claims 23 samples per spike; the records hold 19.
+        p = tmp_path / "v13.spk"
+        p.write_bytes(_with_combined_header(fs=25_000.0, hdr_n_samp=23))
+        with caplog.at_level("WARNING"):
+            result, _ = load_spikes_from_spk(p)
+        assert "does not fit" in caplog.text
+        assert len(result["A1_11"]) == 1

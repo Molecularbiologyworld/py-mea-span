@@ -14,7 +14,7 @@ Typical usage
 >>> exp = MEAExperiment("recording.spk", metadata="plate_map.csv")
 >>> exp.run()
 >>> exp.spike_metrics.head()
->>> fig = exp.plot_trajectory("mean_mfr_active_hz")
+>>> fig = exp.plot_trajectory("mean_mfr_hz")
 
 Public API
 ----------
@@ -428,7 +428,7 @@ class MEAExperiment:
         Identity: well_id, n_electrodes
 
         Category 1 – Activity:
-            n_spikes, n_active, mean_mfr_active_hz, isi_cv_avg
+            n_spikes, n_active, mean_mfr_hz, isi_cv_avg
 
         Category 2 – Electrode burst (11 metrics):
             n_bursts, n_bursting_electrodes, burst_duration_avg,
@@ -493,7 +493,7 @@ class MEAExperiment:
                 # Category 1
                 "n_spikes": n_spikes_total,
                 "n_active": n_active,
-                "mean_mfr_active_hz": mean_mfr,
+                "mean_mfr_hz": mean_mfr,
                 "isi_cv_avg": mean_cv,
                 # Category 2
                 **ebm,
@@ -535,7 +535,7 @@ class MEAExperiment:
 
         Columns
         -------
-        well_id, n_electrodes, n_spikes, n_active, mean_mfr_active_hz,
+        well_id, n_electrodes, n_spikes, n_active, mean_mfr_hz,
         isi_cv_avg, n_bursts, n_bursting_electrodes, burst_duration_avg,
         n_spikes_per_burst_avg, mean_isi_within_burst_avg,
         median_isi_within_burst_avg, median_mean_isi_ratio_burst_avg,
@@ -696,7 +696,7 @@ class MEAExperiment:
 
         Examples
         --------
-        >>> res = exp.compare("mean_mfr_active_hz")
+        >>> res = exp.compare("mean_mfr_hz")
         >>> res.p_value < 0.05
         True
         """
