@@ -240,7 +240,7 @@ pip install py-mea-span==0.7.0
 mea-span --version
 ```
 
-**2. Get the recordings.** Download the 54 `.spk` files (Zenodo; the link will be added here when the dataset is released) into a folder named `data`, and run the following commands from the folder that contains `data`.
+**2. Get the recordings.** Download the 54 `.spk` files from Zenodo ([10.5281/zenodo.24989480](https://doi.org/10.5281/zenodo.24989480)) into a folder named `data`, and run the following commands from the folder that contains `data`.
 
 **3. Build the master table.** The `--well` flags give the condition, biological replicate, technical replicate and batch of each well. This step reads all 54 recordings and takes about four minutes.
 
